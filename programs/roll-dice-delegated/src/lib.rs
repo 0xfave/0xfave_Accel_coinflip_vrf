@@ -8,68 +8,89 @@ use ephemeral_vrf_sdk::types::SerializableAccountMeta;
 
 declare_id!("D74Ho1cWBHgZNpVG4FnBBA4JtjX4HFZ5QqqRXXVKA8gM");
 
-pub const PLAYER_SEED: &[u8] = b"playerd2";
+pub const GAME_SEED: &[u8] = b"coinflip";
+pub const HEADS: u8 = 0;
+pub const TAILS: u8 = 1;
 
 #[ephemeral]
 #[program]
-pub mod random_dice_delegated {
+pub mod coin_flip_delegated {
     use super::*;
 
     pub fn initialize(ctx: Context<Initialize>) -> Result<()> {
-        msg!(
-            "Initializing player account: {:?}",
-            ctx.accounts.player.key()
-        );
-        let player = &mut ctx.accounts.player;
-        player.last_result = 0;
-        player.rollnum = 0;
+        let game = &mut ctx.accounts.game;
+        game.player = ctx.accounts.payer.key();
+        game.state = GameState::Idle;
+        game.outcome = HEADS;
+        game.bump = ctx.bumps.game;
+
+        msg!("Delegated coin flip game created for {:?}", game.player);
         Ok(())
     }
 
-    pub fn roll_dice_delegated(
-        ctx: Context<DoRollDiceDelegatedCtx>,
+    pub fn request_flip_delegated(
+        ctx: Context<RequestFlipDelegatedCtx>,
         client_seed: u8,
     ) -> Result<()> {
-        msg!("Requesting randomness...");
+        let game = &ctx.accounts.game;
+        require!(game.state == GameState::Idle, GameError::WrongState);
+
+        let game_key = game.key();
+        let game_pubkey = game.key();
+        let player = game.player;
+        let caller_seed = build_caller_seed(game_key, client_seed);
+
         let ix = create_request_randomness_ix(RequestRandomnessParams {
             payer: ctx.accounts.payer.key(),
             oracle_queue: ctx.accounts.oracle_queue.key(),
             callback_program_id: ID,
-            callback_discriminator: instruction::CallbackRollDiceSimple::DISCRIMINATOR.to_vec(),
-            caller_seed: [client_seed; 32],
+            callback_discriminator: instruction::CallbackFlipDelegated::DISCRIMINATOR.to_vec(),
             accounts_metas: Some(vec![SerializableAccountMeta {
-                pubkey: ctx.accounts.player.key(),
+                pubkey: game_pubkey,
                 is_signer: false,
                 is_writable: true,
             }]),
+            caller_seed,
             ..Default::default()
         });
+
         ctx.accounts
             .invoke_signed_vrf(&ctx.accounts.payer.to_account_info(), &ix)?;
+
+        let game = &mut ctx.accounts.game;
+        game.state = GameState::Requested;
+        msg!("Delegated coin flip requested for {:?}", player);
         Ok(())
     }
 
-    pub fn callback_roll_dice_simple(
-        ctx: Context<CallbackRollDiceSimpleCtx>,
+    pub fn callback_flip_delegated(
+        ctx: Context<CallbackFlipDelegated>,
         randomness: [u8; 32],
     ) -> Result<()> {
-        let player = &mut ctx.accounts.player;
-        let rnd_u8 = ephemeral_vrf_sdk::rnd::random_u8_with_range(&randomness, 1, 6);
-        msg!("Consuming random number: {:?}", rnd_u8);
-        player.rollnum = player.rollnum.saturating_add(1);
-        msg!("Roll number: {:?}", player.rollnum);
-        player.last_result = rnd_u8;
+        let game = &mut ctx.accounts.game;
+        require!(game.state == GameState::Requested, GameError::WrongState);
+
+        game.outcome = randomness[0] % 2;
+        game.state = GameState::Settled;
+
+        msg!(
+            "Delegated coin flip result for {:?}: {}",
+            game.player,
+            if game.outcome == HEADS {
+                "HEADS"
+            } else {
+                "TAILS"
+            }
+        );
         Ok(())
     }
 
-    // Delegate the player account to use the VRF in the ephemeral rollups
-    /// Set specific validator based on ER, see https://docs.magicblock.gg/pages/get-started/how-integrate-your-program/local-setup
+    /// Set specific validator based on ER, see MagicBlock local setup docs.
     pub fn delegate(ctx: Context<DelegateInput>) -> Result<()> {
-        ctx.accounts.delegate_player(
+        ctx.accounts.delegate_game(
             &ctx.accounts.user,
-            &[PLAYER_SEED, &ctx.accounts.user.key().to_bytes().as_slice()],
+            &[GAME_SEED, &ctx.accounts.user.key().to_bytes().as_slice()],
             DelegateConfig {
-                // Optionally set a specific validator from the first remaining account
                 validator: ctx.remaining_accounts.first().map(|acc| acc.key()),
                 ..Default::default()
             },
@@ -77,69 +98,66 @@ pub mod random_dice_delegated {
         Ok(())
     }
 
-    // Undelegate the player account
     pub fn undelegate(ctx: Context<Undelegate>) -> Result<()> {
         commit_and_undelegate_accounts(
-            &ctx.accounts.payer,
-            vec![&ctx.accounts.user.to_account_info()],
-            &ctx.accounts.magic_context,
-            &ctx.accounts.magic_program,
+            &ctx.accounts.payer.to_account_info(),
+            vec![&ctx.accounts.game.to_account_info()],
+            &ctx.accounts.magic_context.to_account_info(),
+            &ctx.accounts.magic_program.to_account_info(),
         )?;
         Ok(())
     }
+}
+
+fn build_caller_seed(game_key: Pubkey, client_seed: u8) -> [u8; 32] {
+    let mut caller_seed = [0u8; 32];
+    caller_seed[..31].copy_from_slice(&game_key.to_bytes()[..31]);
+    caller_seed[31] = client_seed;
+    caller_seed
 }
 
 #[derive(Accounts)]
 pub struct Initialize<'info> {
     #[account(mut)]
     pub payer: Signer<'info>,
-    #[account(init_if_needed, payer = payer, space = 8 + 2, seeds = [PLAYER_SEED, payer.key().to_bytes().as_slice()], bump)]
-    pub player: Account<'info, Player>,
+    #[account(
+        init,
+        payer = payer,
+        space = 8 + Game::INIT_SPACE,
+        seeds = [GAME_SEED, payer.key().to_bytes().as_slice()],
+        bump
+    )]
+    pub game: Account<'info, Game>,
     pub system_program: Program<'info, System>,
 }
 
 #[vrf]
 #[derive(Accounts)]
-pub struct DoRollDiceCtx<'info> {
+pub struct RequestFlipDelegatedCtx<'info> {
     #[account(mut)]
     pub payer: Signer<'info>,
-    #[account(seeds = [PLAYER_SEED, payer.key().to_bytes().as_slice()], bump)]
-    pub player: Account<'info, Player>,
-    /// CHECK: The oracle queue
-    #[account(mut, address = ephemeral_vrf_sdk::consts::DEFAULT_QUEUE)]
-    pub oracle_queue: AccountInfo<'info>,
-}
-
-#[vrf]
-#[derive(Accounts)]
-pub struct DoRollDiceDelegatedCtx<'info> {
-    #[account(mut)]
-    pub payer: Signer<'info>,
-    #[account(seeds = [PLAYER_SEED, payer.key().to_bytes().as_slice()], bump)]
-    pub player: Account<'info, Player>,
-    /// CHECK: The oracle queue
+    #[account(
+        mut,
+        seeds = [GAME_SEED, payer.key().to_bytes().as_slice()],
+        bump = game.bump
+    )]
+    pub game: Account<'info, Game>,
+    /// CHECK: MagicBlock's ER VRF queue
     #[account(mut, address = ephemeral_vrf_sdk::consts::DEFAULT_EPHEMERAL_QUEUE)]
     pub oracle_queue: AccountInfo<'info>,
 }
 
 #[derive(Accounts)]
-pub struct CallbackRollDiceCtx<'info> {
-    /// This check ensure that the vrf_program_identity (which is a PDA) is a singer
-    /// enforcing the callback is executed by the VRF program trough CPI
+pub struct CallbackFlipDelegated<'info> {
+    /// CHECK: Verified signer PDA from the VRF program
     #[account(address = ephemeral_vrf_sdk::consts::VRF_PROGRAM_IDENTITY)]
     pub vrf_program_identity: Signer<'info>,
-    #[account(mut)]
-    pub player: Account<'info, Player>,
-}
-
-#[derive(Accounts)]
-pub struct CallbackRollDiceSimpleCtx<'info> {
-    /// This check ensure that the vrf_program_identity (which is a PDA) is a singer
-    /// enforcing the callback is executed by the VRF program trough CPI
-    #[account(address = ephemeral_vrf_sdk::consts::VRF_PROGRAM_IDENTITY)]
-    pub vrf_program_identity: Signer<'info>,
-    #[account(mut)]
-    pub player: Account<'info, Player>,
+    #[account(
+        mut,
+        seeds = [GAME_SEED, game.player.as_ref()],
+        bump = game.bump
+    )]
+    pub game: Account<'info, Game>,
 }
 
 #[delegate]
@@ -147,9 +165,13 @@ pub struct CallbackRollDiceSimpleCtx<'info> {
 pub struct DelegateInput<'info> {
     #[account(mut)]
     pub user: Signer<'info>,
-    /// CHECK The pda to delegate
-    #[account(mut, del, seeds = [PLAYER_SEED, user.key().to_bytes().as_slice()], bump)]
-    pub player: Account<'info, Player>,
+    #[account(
+        mut,
+        del,
+        seeds = [GAME_SEED, user.key().to_bytes().as_slice()],
+        bump
+    )]
+    pub game: Account<'info, Game>,
 }
 
 #[commit]
@@ -157,12 +179,32 @@ pub struct DelegateInput<'info> {
 pub struct Undelegate<'info> {
     #[account(mut)]
     pub payer: Signer<'info>,
-    #[account(mut, seeds = [PLAYER_SEED, payer.key().to_bytes().as_slice()], bump)]
-    pub user: Account<'info, Player>,
+    #[account(
+        mut,
+        seeds = [GAME_SEED, payer.key().to_bytes().as_slice()],
+        bump = game.bump
+    )]
+    pub game: Account<'info, Game>,
+}
+
+#[derive(AnchorSerialize, AnchorDeserialize, Clone, PartialEq, Eq, InitSpace)]
+pub enum GameState {
+    Idle,
+    Requested,
+    Settled,
 }
 
 #[account]
-pub struct Player {
-    pub last_result: u8,
-    pub rollnum: u8,
+#[derive(InitSpace)]
+pub struct Game {
+    pub player: Pubkey,
+    pub state: GameState,
+    pub outcome: u8,
+    pub bump: u8,
+}
+
+#[error_code]
+pub enum GameError {
+    #[msg("Game is not in the expected state for this instruction")]
+    WrongState,
 }
